@@ -3,6 +3,7 @@ import JSZip from 'jszip'
 import { supabase } from '../lib/supabase'
 import { db, type GuiaUploadRow } from '../lib/db'
 import { useOnline } from '../hooks/useOnline'
+import { CamaraModal, camaraDisponible } from '../components/CamaraModal'
 
 const BUCKET = 'archivo-guias'
 const CONTRATOS = ['AP', 'P1', 'P2', 'P4', 'P5'] as const
@@ -41,7 +42,12 @@ async function comprimirImagen(file: File): Promise<Blob> {
     canvas.width = Math.round(bmp.width * escala)
     canvas.height = Math.round(bmp.height * escala)
     canvas.getContext('2d')?.drawImage(bmp, 0, 0, canvas.width, canvas.height)
+    // Se libera la memoria apenas se dibuja: en celulares con poca RAM, una foto de 12+ MP
+    // decodificada más el canvas puede hacer que el sistema cierre la app.
+    bmp.close()
     const blob = await new Promise<Blob | null>(res => canvas.toBlob(res, 'image/jpeg', 0.9))
+    canvas.width = 0
+    canvas.height = 0
     return blob ?? file
   } catch {
     return file
@@ -132,9 +138,52 @@ interface FotoNueva {
   nombre: string
 }
 
+// Si Android cierra la app (p. ej. al abrir la cámara o la galería del teléfono), al volver
+// arranca de cero. Para no dejar a la persona en la lista de contratos ni perder las fotos
+// elegidas, se recuerda la carpeta en que estaba y las fotos aún sin guardar.
+const UBICACION_KEY = 'archivo_guias_ubicacion'
+const UBICACION_VIGENCIA_MS = 4 * 60 * 60 * 1000
+const BORRADOR_KEY = 'archivo-guias-borrador'
+const fotoKey = (id: string) => `archivo-guias-foto:${id}`
+
+interface Ubicacion {
+  contrato: Contrato | null
+  ruta: Carpeta[]
+}
+
+interface BorradorFotos extends Ubicacion {
+  fotos: { id: string; nombre: string; archivo: string; tipo: string }[]
+}
+
+function leerUbicacion(): Ubicacion {
+  try {
+    const u = JSON.parse(localStorage.getItem(UBICACION_KEY) ?? 'null') as (Ubicacion & { t: number }) | null
+    if (u && Date.now() - u.t < UBICACION_VIGENCIA_MS && (u.contrato === null || CONTRATOS.includes(u.contrato)))
+      return { contrato: u.contrato, ruta: Array.isArray(u.ruta) ? u.ruta : [] }
+  } catch {
+    // sin localStorage: se parte de cero
+  }
+  return { contrato: null, ruta: [] }
+}
+
+function guardarUbicacion(u: Ubicacion) {
+  try {
+    localStorage.setItem(UBICACION_KEY, JSON.stringify({ ...u, t: Date.now() }))
+  } catch {
+    // best-effort
+  }
+}
+
+function borrarFotosBorrador(ids: string[]) {
+  if (ids.length) void db.drafts.bulkDelete(ids.map(fotoKey)).catch(() => undefined)
+}
+
 export function ArchivoGuias() {
-  const [contrato, setContrato] = useState<Contrato | null>(null)
-  const [ruta, setRuta] = useState<Carpeta[]>([])
+  const [contrato, setContrato] = useState<Contrato | null>(() => leerUbicacion().contrato)
+  const [ruta, setRuta] = useState<Carpeta[]>(() => leerUbicacion().ruta)
+  const [camaraAbierta, setCamaraAbierta] = useState(false)
+  const [recuperadas, setRecuperadas] = useState(0)
+  const borradorListo = useRef(false)
   const [carpetas, setCarpetas] = useState<Carpeta[]>([])
   const [archivos, setArchivos] = useState<Archivo[]>([])
   const [loading, setLoading] = useState(false)
@@ -205,22 +254,93 @@ export function ArchivoGuias() {
     setArchivos([])
   }
 
+  useEffect(() => {
+    guardarUbicacion({ contrato, ruta })
+  }, [contrato, ruta])
+
+  // Al abrir la pantalla se recuperan las fotos que quedaron sin guardar si la app se cerró.
+  useEffect(() => {
+    let cancelado = false
+    void (async () => {
+      try {
+        const fila = await db.drafts.get(BORRADOR_KEY)
+        const b = fila?.data as BorradorFotos | undefined
+        if (!b?.fotos?.length || !b.contrato || !CONTRATOS.includes(b.contrato)) return
+        const filas = await db.drafts.bulkGet(b.fotos.map(f => fotoKey(f.id)))
+        const recuperadas: FotoNueva[] = []
+        b.fotos.forEach((f, i) => {
+          const blob = (filas[i]?.data as { blob?: Blob } | undefined)?.blob
+          if (!(blob instanceof Blob)) return
+          const file = blob instanceof File ? blob : new File([blob], f.archivo, { type: f.tipo || blob.type })
+          recuperadas.push({ id: f.id, file, preview: URL.createObjectURL(file), nombre: f.nombre })
+        })
+        if (cancelado) {
+          recuperadas.forEach(f => URL.revokeObjectURL(f.preview))
+          return
+        }
+        if (recuperadas.length) {
+          setContrato(b.contrato)
+          setRuta(Array.isArray(b.ruta) ? b.ruta : [])
+          setFotos(prev => [...recuperadas, ...prev])
+          setRecuperadas(recuperadas.length)
+        }
+      } catch {
+        // Si no se pudo leer el borrador se sigue normal.
+      } finally {
+        if (!cancelado) borradorListo.current = true
+      }
+    })()
+    return () => {
+      cancelado = true
+    }
+  }, [])
+
+  // Lista de fotos sin guardar (con sus nombres y la carpeta de destino). Las imágenes se
+  // guardan aparte, una vez, al elegirlas.
+  useEffect(() => {
+    if (!borradorListo.current) return
+    const p: Promise<unknown> = fotos.length
+      ? db.drafts.put({
+          key: BORRADOR_KEY,
+          data: {
+            contrato,
+            ruta,
+            fotos: fotos.map(f => ({ id: f.id, nombre: f.nombre, archivo: f.file.name, tipo: f.file.type })),
+          } satisfies BorradorFotos,
+          updatedAt: Date.now(),
+        })
+      : db.drafts.delete(BORRADOR_KEY)
+    void p.catch(() => undefined)
+  }, [fotos, contrato, ruta])
+
   // Las fotos elegidas (de la cámara o varias de la galería) se suman a la lista del
   // formulario. El nombre parte vacío: el que trae el archivo del celular son solo
   // números (IMG_20261109_…) que había que borrar a mano.
+  function agregarFotos(files: File[]) {
+    if (!files.length) return
+    borradorListo.current = true
+    const nuevas = files.map(file => ({
+      id: crypto.randomUUID(),
+      file,
+      preview: URL.createObjectURL(file),
+      nombre: '',
+    }))
+    void db.drafts
+      .bulkPut(nuevas.map(f => ({ key: fotoKey(f.id), data: { blob: f.file }, updatedAt: Date.now() })))
+      .catch(() => undefined)
+    setFotos(prev => [...prev, ...nuevas])
+  }
+
   function onArchivo(e: ChangeEvent<HTMLInputElement>) {
     const files = Array.from(e.target.files ?? [])
     e.target.value = ''
-    if (!files.length) return
-    setFotos(prev => [
-      ...prev,
-      ...files.map(file => ({
-        id: crypto.randomUUID(),
-        file,
-        preview: URL.createObjectURL(file),
-        nombre: '',
-      })),
-    ])
+    agregarFotos(files)
+  }
+
+  // La cámara de la app evita que el teléfono cierre la PWA al abrir su app de cámara.
+  function abrirCamara() {
+    if (camaraDisponible()) setCamaraAbierta(true)
+    else camaraRef.current?.click()
   }
 
   function quitarFoto(id: string) {
@@ -229,13 +349,16 @@ export function ArchivoGuias() {
       if (f) URL.revokeObjectURL(f.preview)
       return prev.filter(x => x.id !== id)
     })
+    borrarFotosBorrador([id])
   }
 
   function cerrarSubida() {
     if (saving) return
     if (fotos.length > 1 && !window.confirm(`¿Descartar las ${fotos.length} fotos sin guardar?`)) return
     fotos.forEach(f => URL.revokeObjectURL(f.preview))
+    borrarFotosBorrador(fotos.map(f => f.id))
     setFotos([])
+    setRecuperadas(0)
   }
 
   const recargarPendientes = useCallback(async () => {
@@ -335,7 +458,9 @@ export function ArchivoGuias() {
     // Las que ya quedaron en la cola salen del formulario; si alguna falló, las que faltan
     // siguen ahí para reintentar sin perder los nombres escritos.
     lista.filter(f => guardadas.includes(f.id)).forEach(f => URL.revokeObjectURL(f.preview))
+    borrarFotosBorrador(guardadas)
     setFotos(prev => prev.filter(f => !guardadas.includes(f.id)))
+    if (!fallo) setRecuperadas(0)
     setSaving(false)
     setProgreso(null)
     if (fallo) setError(fallo)
@@ -567,7 +692,7 @@ export function ArchivoGuias() {
           </nav>
 
           <div className="flex flex-wrap gap-2 mb-5">
-            <button onClick={() => camaraRef.current?.click()} className="btn-primary btn-sm">
+            <button onClick={abrirCamara} className="btn-primary btn-sm">
               📷 Tomar foto
             </button>
             <button onClick={() => galeriaRef.current?.click()} className="btn-secondary btn-sm">
@@ -680,6 +805,11 @@ export function ArchivoGuias() {
       {fotos.length > 0 && (
         <Modal titulo={fotos.length > 1 ? `Guardar ${fotos.length} guías` : 'Guardar guía'} onClose={cerrarSubida}>
           <form onSubmit={e => void guardarSubida(e)} className="space-y-4">
+            {recuperadas > 0 && (
+              <p className="rounded-lg bg-warn/10 border border-warn/40 p-2 text-xs text-dark" data-testid="fotos-recuperadas">
+                Recuperamos {recuperadas === 1 ? 'la foto que' : `las ${recuperadas} fotos que`} no alcanzaste a guardar. Ponle nombre y guarda.
+              </p>
+            )}
             {fotos.length === 1 ? (
               <>
                 <img src={fotos[0].preview} alt="Vista previa" className="w-full max-h-64 object-contain rounded-lg bg-gray-100" />
@@ -749,7 +879,7 @@ export function ArchivoGuias() {
             <div className="flex flex-wrap gap-2">
               <button
                 type="button"
-                onClick={() => camaraRef.current?.click()}
+                onClick={abrirCamara}
                 disabled={saving}
                 className="btn-secondary btn-sm"
               >
@@ -778,6 +908,17 @@ export function ArchivoGuias() {
             />
           </form>
         </Modal>
+      )}
+
+      {camaraAbierta && (
+        <CamaraModal
+          onFoto={file => agregarFotos([file])}
+          onClose={() => setCamaraAbierta(false)}
+          onUsarCamaraTelefono={() => {
+            setCamaraAbierta(false)
+            camaraRef.current?.click()
+          }}
+        />
       )}
 
       {renombrando && (
