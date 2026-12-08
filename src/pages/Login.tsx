@@ -219,8 +219,27 @@ export function Login() {
     setPassword2('')
   }
 
+  // Cuentas creadas con correo que también tienen RUT: el correo técnico del RUT no existe,
+  // así que la función del servidor busca la cuenta por RUT y devuelve la sesión.
+  async function entrarRutConCorreo(): Promise<boolean> {
+    try {
+      const { data } = await supabase.functions.invoke('ingresar-rut', { body: { rut, password } })
+      if (!data?.ok) return false
+      const { error } = await supabase.auth.setSession({
+        access_token: data.access_token,
+        refresh_token: data.refresh_token,
+      })
+      return !error
+    } catch {
+      return false
+    }
+  }
+
   async function entrar(email: string, clave: string, metodo: 'rut' | 'usuario'): Promise<boolean> {
-    const { error: authError } = await supabase.auth.signInWithPassword({ email, password: clave })
+    let { error: authError } = await supabase.auth.signInWithPassword({ email, password: clave })
+    if (authError && metodo === 'rut' && !isAuthRetryableFetchError(authError) && (await entrarRutConCorreo())) {
+      authError = null
+    }
     if (authError) {
       setError(
         isAuthRetryableFetchError(authError)
